@@ -43,18 +43,53 @@ jobs:
           path: |
             sbom.json
             trivy-result.json
+      - name: Write severity summary
+        if: always()
+        run: |
+          echo "### Trivy severity summary" >> $GITHUB_STEP_SUMMARY
+          if [ -s trivy-result.json ]; then
+            jq -r '
+              (.Results // [])[]
+              | (.Vulnerabilities // [])
+              | .[].Severity
+            ' trivy-result.json \
+            | sort | uniq -c >> $GITHUB_STEP_SUMMARY
+          else
+            echo "No trivy-result.json" >> $GITHUB_STEP_SUMMARY
+          fi
 
       - name: Send report to Shuffle (SOAR)
         if: always()
         env:
           SHUFFLE_WEBHOOK_URL: ${{ secrets.SHUFFLE_WEBHOOK_URL }}
         run: |
-          SUMMARY=$(jq -rc '[
-            .Results[]
-            | {target:.Target, total:(.Vulnerabilities//[] | length)}
-          ]' trivy-result.json)
+          # Jika file tidak ada / kosong, kirim payload minimal & jangan gagalkan job
+          if [ ! -s trivy-result.json ]; then
+            curl -sS -X POST "$SHUFFLE_WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -d '{"tool":"Trivy","summary":[],"note":"no trivy-result.json"}' || true
+            exit 0
+          fi
 
-          curl -X POST "$SHUFFLE_WEBHOOK_URL" \
+          # Ringkas hasil dengan guard untuk null
+          SUMMARY=$(jq -rc '
+            [ (.Results // [])[] |
+              {
+                target: .Target,
+                total:  ((.Vulnerabilities // []) | length),
+                severities: (
+                  (.Vulnerabilities // [])
+                  | group_by(.Severity)
+                  | map({ (.[0].Severity): length })
+                  | add // {}
+                )
+              }
+            ] // []
+          ' trivy-result.json 2>/dev/null || echo "[]")
+
+          # Kirim ke Shuffle; jangan buat job fail kalau webhook error
+          curl -sS -X POST "$SHUFFLE_WEBHOOK_URL" \
             -H "Content-Type: application/json" \
-            -d "$(jq -nc --arg tool "Trivy" --argjson summary "$SUMMARY" '{tool:$tool, summary:$summary}')"
+            -d "$(jq -nc --arg tool "Trivy" --argjson summary "$SUMMARY" '{tool:$tool, summary:$summary}')" \
+            || true
 
